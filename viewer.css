@@ -48,6 +48,18 @@ main { padding: 16px 24px 48px; margin: 0 auto; }
 #summary .meta { color: var(--muted); }
 #summary .commit-pick { display: block; margin-top: 8px; color: var(--muted); }
 #summary .commit-pick select { max-width: 60ch; font: inherit; color: var(--fg); }
+#summary .commit-info, #summary .commit-list {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--head);
+}
+#summary .commit-list { max-height: 160px; overflow: auto; font-size: 13px; }
+#summary .commit-head, #summary .commit-line { display: flex; gap: 10px; align-items: baseline; }
+#summary .commit-line .commit-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#summary .sha { font-family: var(--mono); }
+#summary .commit-msg { margin: 6px 0 0; font: inherit; white-space: pre-wrap; word-break: break-word; }
 #summary .skipped { margin-top: 8px; color: var(--muted); font-size: 13px; }
 
 .status {

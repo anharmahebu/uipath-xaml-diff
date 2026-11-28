@@ -3,7 +3,7 @@
 
   var API = 'https://api.github.com';
   var state = { files: [], mode: 'changes', view: 'studio', open: {}, reviewed: {}, reviewKey: null,
-    pr: null, commit: '', loadSeq: 0 };
+    pr: null, repoFile: null, commit: '', loadSeq: 0 };
   var VIEWS = { studio: 1, sidebyside: 1, text: 1 };
 
   // ---------- helpers ----------
@@ -99,7 +99,7 @@
   function fetchList(token, path, maxPages, pick) {
     var all = [];
     function page(n) {
-      return apiFetch(token, path + '?per_page=100&page=' + n).then(function (res) {
+      return apiFetch(token, path + (path.indexOf('?') >= 0 ? '&' : '?') + 'per_page=100&page=' + n).then(function (res) {
         var list = pick ? pick(res) : res;
         all = all.concat(list);
         if (list.length === 100 && n < maxPages) return page(n + 1);
@@ -155,20 +155,7 @@
       }
       setStatus('Loading ' + xaml.length + ' XAML file(s) ...');
 
-      return Promise.all(xaml.map(function (f) {
-        var oldPath = f.previous_filename || f.filename;
-        var needOld = f.status !== 'added';
-        var needNew = f.status !== 'removed';
-        var pOld = needOld ? fetchContent(token, r.oldRepo, oldPath, r.oldRef) : Promise.resolve(null);
-        var pNew = !needNew ? Promise.resolve(null)
-          : r.newRepo ? fetchContent(token, r.newRepo, f.filename, r.newRef)
-          : Promise.reject(new Error('Head repository is no longer available (deleted fork).'));
-        return Promise.all([pOld, pNew]).then(function (texts) {
-          return { name: f.filename, oldName: f.previous_filename || null, status: f.status, sha: f.sha, oldText: texts[0], newText: texts[1], error: null };
-        }, function (err) {
-          return { name: f.filename, oldName: f.previous_filename || null, status: f.status, sha: f.sha, oldText: null, newText: null, error: err.message };
-        });
-      })).then(function (loaded) {
+      return Promise.all(xaml.map(function (f) { return loadXamlFile(token, f, r); })).then(function (loaded) {
         if (seq !== state.loadSeq) return;
         state.files = loaded;
         setStatus(null);
@@ -177,6 +164,102 @@
     }).catch(function (err) {
       if (seq === state.loadSeq) setStatus(err.message, true);
     });
+  }
+
+  // f = a GitHub file entry ({ filename, previous_filename, status, sha }); r = { oldRepo, oldRef, newRepo, newRef }
+  function loadXamlFile(token, f, r) {
+    var oldPath = f.previous_filename || f.filename;
+    var needOld = f.status !== 'added';
+    var needNew = f.status !== 'removed';
+    var pOld = needOld ? fetchContent(token, r.oldRepo, oldPath, r.oldRef) : Promise.resolve(null);
+    var pNew = !needNew ? Promise.resolve(null)
+      : r.newRepo ? fetchContent(token, r.newRepo, f.filename, r.newRef)
+      : Promise.reject(new Error('Head repository is no longer available (deleted fork).'));
+    return Promise.all([pOld, pNew]).then(function (texts) {
+      return { name: f.filename, oldName: f.previous_filename || null, status: f.status, sha: f.sha, oldText: texts[0], newText: texts[1], error: null };
+    }, function (err) {
+      return { name: f.filename, oldName: f.previous_filename || null, status: f.status, sha: f.sha, oldText: null, newText: null, error: err.message };
+    });
+  }
+
+  // ---------- repository file (github.com/<o>/<r>/blob/<ref>/<path>) ----------
+
+  // blob = '<ref>/<path>' as in the URL; a ref may contain '/', so try the shortest ref first and move on while not found
+  function loadRepoFile(owner, repo, blob) {
+    var token;
+    var full = encodeURIComponent(owner) + '/' + encodeURIComponent(repo);
+    var parts = blob.split('/').map(decodeURIComponent);
+    setStatus('Loading ' + parts[parts.length - 1] + ' ...');
+    function tryRef(i) {
+      var ref = parts.slice(0, i).join('/'), path = parts.slice(i).join('/');
+      return fetchContent(token, full, path, ref).then(function (text) {
+        return { ref: ref, path: path, text: text };
+      }, function (err) {
+        if (err.status === 404 && i < parts.length - 1) return tryRef(i + 1);
+        throw err;
+      });
+    }
+    return getToken().then(function (t) {
+      token = t;
+      return tryRef(1);
+    }).then(function (file) {
+      return fetchList(token, '/repos/' + full + '/commits?sha=' + encodeURIComponent(file.ref) + '&path=' + encodeURIComponent(file.path), 3)
+        .then(function (commits) {
+          state.repoFile = { token: token, full: full, owner: owner, repo: repo, ref: file.ref, path: file.path, text: file.text, commits: commits };
+          return showRepoFile('');
+        });
+    }).catch(function (err) {
+      setStatus(err.message, true);
+    });
+  }
+
+  // sha '' = view the file at its ref (no diff); a commit sha = what that commit changed in this file
+  function showRepoFile(sha) {
+    var rf = state.repoFile;
+    var seq = ++state.loadSeq;
+    var commit = rf.commits.filter(function (c) { return c.sha === sha; })[0];
+    state.commit = sha;
+    state.files = [];
+    renderRepoSummary();
+    renderFiles();
+    if (!commit) {
+      // without a diff, "Changes only" would fold everything away
+      state.mode = 'full';
+      document.querySelector('input[name="mode"][value="full"]').checked = true;
+      state.files = [{ name: rf.path, oldName: null, status: 'modified', sha: null, oldText: rf.text, newText: rf.text, error: null, viewOnly: true }];
+      setStatus(null);
+      renderFiles();
+      return Promise.resolve();
+    }
+    setStatus('Loading commit ' + sha.slice(0, 7) + ' ...');
+    return fetchList(rf.token, '/repos/' + rf.full + '/commits/' + sha, 30, function (c) { return c.files || []; }).then(function (files) {
+      var f = files.filter(function (x) { return x.filename === rf.path; })[0];
+      if (!f) throw new Error('This commit does not change ' + rf.path + '.');
+      return loadXamlFile(rf.token, f, { oldRepo: rf.full, oldRef: commit.parents.length ? commit.parents[0].sha : null, newRepo: rf.full, newRef: sha });
+    }).then(function (loaded) {
+      if (seq !== state.loadSeq) return;
+      state.files = [loaded];
+      setStatus(null);
+      renderFiles();
+    }).catch(function (err) {
+      if (seq === state.loadSeq) setStatus(err.message, true);
+    });
+  }
+
+  function renderRepoSummary() {
+    var rf = state.repoFile;
+    var s = document.getElementById('summary');
+    s.textContent = '';
+    var h = el('h1');
+    var a = el('a', 'link', rf.path);
+    a.href = 'https://github.com/' + rf.full + '/blob/' + encodePath(rf.ref) + '/' + encodePath(rf.path);
+    a.target = '_blank';
+    h.appendChild(a);
+    s.appendChild(h);
+    s.appendChild(el('div', 'meta', rf.owner + '/' + rf.repo + '  ·  ' + rf.ref + '  ·  ' + rf.commits.length + ' commit(s) changed this file'));
+    s.appendChild(commitPicker(rf.commits, 'None (view file)', false, showRepoFile));
+    if (state.commit) s.appendChild(commitInfo(rf.commits, state.commit));
+    document.title = 'XAML Diff · ' + rf.path.split('/').pop();
   }
 
   // ---------- rendering ----------
@@ -192,7 +275,8 @@
     s.appendChild(h);
     s.appendChild(el('div', 'meta',
       owner + '/' + repo + '  ·  ' + info.base.ref + ' ← ' + info.head.label + '  ·  ' + files.length + ' file(s) changed'));
-    s.appendChild(commitPicker());
+    s.appendChild(commitPicker(state.pr.commits, 'All commits (' + state.pr.commits.length + ')', true, loadChanges));
+    s.appendChild(commitInfo(state.pr.commits, state.commit));
     var other = files.filter(function (f) { return !isXaml(f.filename); }).map(function (f) { return f.filename; });
     if (other.length) {
       s.appendChild(el('div', 'skipped', 'Not shown here (non-XAML, use GitHub diff): ' + other.join(', ')));
@@ -200,19 +284,55 @@
     document.title = 'XAML Diff · ' + repo + ' #' + info.number;
   }
 
-  // "Changes from" dropdown: all commits, or one commit of the PR (GitHub lists them oldest first)
-  function commitPicker() {
+  // "Changes from" dropdown: the first option (value '') or one commit; PR commits are listed oldest first and numbered
+  function commitPicker(commits, firstLabel, numbered, onChange) {
     var label = el('label', 'commit-pick', 'Changes from ');
     var sel = el('select');
-    sel.appendChild(el('option', null, 'All commits (' + state.pr.commits.length + ')')).value = '';
-    state.pr.commits.forEach(function (c, i) {
+    sel.appendChild(el('option', null, firstLabel)).value = '';
+    commits.forEach(function (c, i) {
       var msg = c.commit.message.split('\n')[0];
-      sel.appendChild(el('option', null, (i + 1) + '. ' + c.sha.slice(0, 7) + '  ' + msg)).value = c.sha;
+      sel.appendChild(el('option', null, (numbered ? (i + 1) + '. ' : '') + c.sha.slice(0, 7) + '  ' + msg)).value = c.sha;
     });
     sel.value = state.commit;
-    sel.addEventListener('change', function () { loadChanges(sel.value); });
+    sel.addEventListener('change', function () { onChange(sel.value); });
     label.appendChild(sel);
     return label;
+  }
+
+  function commitMeta(c) {
+    var who = c.commit.author ? c.commit.author.name : (c.author ? c.author.login : '');
+    var when = c.commit.author && c.commit.author.date ? new Date(c.commit.author.date).toLocaleString() : '';
+    return [who, when].filter(Boolean).join('  ·  ');
+  }
+
+  function shaLink(c) {
+    var a = el('a', 'link sha', c.sha.slice(0, 7));
+    a.href = c.html_url;
+    a.target = '_blank';
+    return a;
+  }
+
+  // commit message(s) above the diff: the full message of the selected commit, or one line per commit
+  function commitInfo(commits, sha) {
+    var c = commits.filter(function (x) { return x.sha === sha; })[0];
+    if (c) {
+      var box = el('div', 'commit-info');
+      var head = el('div', 'commit-head');
+      head.appendChild(shaLink(c));
+      head.appendChild(el('span', 'muted', commitMeta(c)));
+      box.appendChild(head);
+      box.appendChild(el('pre', 'commit-msg', c.commit.message));
+      return box;
+    }
+    var list = el('div', 'commit-list');
+    commits.forEach(function (x) {
+      var line = el('div', 'commit-line');
+      line.appendChild(shaLink(x));
+      line.appendChild(el('span', 'commit-title', x.commit.message.split('\n')[0]));
+      line.appendChild(el('span', 'muted', commitMeta(x)));
+      list.appendChild(line);
+    });
+    return list;
   }
 
   function classify(text) {
@@ -327,7 +447,7 @@
       var v = state.view === 'studio'
         ? XamlStudio.render(f, parseXml, { mode: state.mode })
         : XamlVisual.render(f, state.mode, parseXml);
-      if (v.counts) {
+      if (v.counts && !f.viewOnly) {
         var c = v.counts;
         var parts = [];
         if (c.added) parts.push(['stat-add', c.added + ' added']);
@@ -350,12 +470,14 @@
 
     var ops = XamlDiff.diffLines(o.lines, n.lines);
     var st = XamlDiff.stats(ops);
-    head.appendChild(el('span', 'stat-add', '+' + st.added));
-    head.appendChild(el('span', 'stat-del', '−' + st.removed));
+    if (!f.viewOnly) {
+      head.appendChild(el('span', 'stat-add', '+' + st.added));
+      head.appendChild(el('span', 'stat-del', '−' + st.removed));
+    }
 
     if (st.added === 0 && st.removed === 0) {
-      body.appendChild(el('div', 'empty', 'No logical change (only designer layout / formatting changed).'));
-      if (state.mode === 'full') {
+      if (!f.viewOnly) body.appendChild(el('div', 'empty', 'No logical change (only designer layout / formatting changed).'));
+      if (state.mode === 'full' || f.viewOnly) {
         // show the whole outline as unchanged lines
         var t = diffTable();
         var tb = el('tbody');
@@ -408,7 +530,7 @@
   function renderProgress() {
     var p = document.getElementById('progress');
     var n = state.files.filter(isReviewed).length;
-    p.hidden = !state.files.length;
+    p.hidden = !state.files.length || !!state.repoFile;
     p.textContent = 'Reviewed ' + n + ' / ' + state.files.length + ' files';
     p.classList.toggle('done', n === state.files.length);
   }
@@ -419,7 +541,7 @@
     state.files.forEach(function (f) {
       var box = renderFile(f);
       var head = box.firstChild;
-      head.appendChild(reviewToggle(f, box));
+      if (!state.repoFile) head.appendChild(reviewToggle(f, box));
       head.appendChild(fullscreenButton(box));
       root.appendChild(box);
     });
@@ -495,6 +617,8 @@
   var params = new URLSearchParams(location.search);
   if (params.get('owner') && params.get('repo') && params.get('pr')) {
     loadPullRequest(params.get('owner'), params.get('repo'), params.get('pr'));
+  } else if (params.get('owner') && params.get('repo') && params.get('blob')) {
+    loadRepoFile(params.get('owner'), params.get('repo'), params.get('blob'));
   } else {
     setupLocal();
   }

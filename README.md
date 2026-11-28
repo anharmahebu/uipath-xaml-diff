@@ -20,6 +20,8 @@ For example, a 222-line XML diff of `Main.xaml` (full of ViewState, HintSize and
 
 - A floating **XAML Diff** button on every GitHub Pull Request page.
 - **Changes from** dropdown under the PR title: show the changes of *All commits* (default) or of a single commit in the PR (that commit vs. its first parent), like GitHub's commit filter.
+- **Commit messages** above the diff: with *All commits*, one line per commit (sha, title, author, date); with a single commit, its full message. The sha links to the commit on GitHub.
+- **View a file from the repository:** the **XAML Diff** button also appears on `.xaml` file pages in the Code tab (`github.com/<owner>/<repo>/blob/<branch>/<path>.xaml`). The viewer shows that file without diff colors, in any of the three views. Its *Changes from* dropdown lists the commits that changed the file (newest first); pick one to see what that commit changed in the file, with its commit message.
 - **Studio mode (default):** a layout modeled on the UiPath Studio 21.10 designer.
   - **Center canvas:** a single column with arrows between activities. Each box shows the input fields for its activity type: Assign `To = Value`, Multiple Assign, Log Message (Log Level + Message), Invoke Workflow File (file name + *Import Arguments*), If (Condition + Then/Else side by side), For Each, Read/Write Range, Read/Write Text File, Deserialize JSON, Add Data Row, and more.
   - Shows the **AFTER** version by default. Deleted activities stay in their original position as red ghost boxes (DELETED).
@@ -80,6 +82,7 @@ The token is stored only in this browser (`chrome.storage.local`) and is sent on
   - `GET /repos/{o}/{r}/pulls/{n}/commits`: commits for the *Changes from* dropdown
   - `GET /repos/{o}/{r}/commits/{sha}`: changed files of one commit (when a single commit is selected)
   - `GET /repos/{o}/{r}/contents/{path}?ref={sha}`: file contents at the base and head commits
+  - `GET /repos/{o}/{r}/commits?sha={ref}&path={path}`: history of one file (repository file view)
 - XAML is parsed with `DOMParser` → outline (`lib/xaml-outline.js`) → line-based LCS diff (`lib/diff.js`).
 
 ## Project structure
@@ -104,6 +107,7 @@ visual.js/.css       Side-by-side renderer + Properties panel
 - In Text mode, a moved activity appears as a deletion plus an addition. Studio and Side-by-side modes detect it as MOVED.
 - Up to 3000 files per PR (GitHub API limit).
 - The *Changes from* dropdown lists at most 250 commits (GitHub API limit). Only one commit can be selected at a time (no commit ranges).
+- The repository file view lists at most 300 commits of the file and does not follow renames (commits from before a rename are not listed).
 
 ## Developer guide
 
@@ -121,13 +125,17 @@ This section is for anyone (human or AI agent) changing the code. It should be e
 ### Data flow
 
 ```
-GitHub PR page ── content.js (button) ──┐
-Toolbar icon ───────────────────────────┴─> background.js ─> opens viewer.html?owner=&repo=&pr=
-                                                              (no params = local compare mode)
+GitHub PR page / .xaml blob page ── content.js (button) ──┐
+Toolbar icon ─────────────────────────────────────────────┴─> background.js ─> opens viewer.html?owner=&repo=&pr=
+                                                                               or viewer.html?owner=&repo=&blob=<ref>/<path>
+                                                                               (no params = local compare mode)
 viewer.js
   ├─ loadPullRequest(): PR info + commits -> state.pr, then loadChanges(sha)
   │    loadChanges(''): whole PR (base.sha -> head.sha); loadChanges(commitSha): that commit (parents[0] -> commit, via the base repo)
-  │    -> state.files = [{ name, oldName, status, sha, oldText, newText, error }]
+  │    -> state.files = [{ name, oldName, status, sha, oldText, newText, error }]   (per file: loadXamlFile)
+  ├─ loadRepoFile(): splits blob into ref + path (shortest ref that finds the file), file history -> state.repoFile,
+  │    then showRepoFile(''): one file with oldText = newText, viewOnly: true (forces Full outline);
+  │    showRepoFile(commitSha): what that commit changed in the file (loadXamlFile)
   │    or setupLocal(): two <input type=file> -> same shape
   └─ renderFiles() -> renderFile(f), by state.view:
        'text'       -> XamlOutline.xamlToOutline -> XamlDiff.diffLines / buildHunks -> <table>
@@ -137,18 +145,18 @@ viewer.js
      and return { element, counts: { added, removed, modified, moved } | null }
 ```
 
-`status` is GitHub's file status (`added`, `removed`, `modified`, `renamed`, ...). `sha` is the new blob sha from GitHub (`null` in local mode). `oldText` is `null` for added files, `newText` is `null` for removed files. `state.mode` is `'changes'` or `'full'`.
+`status` is GitHub's file status (`added`, `removed`, `modified`, `renamed`, ...). `sha` is the new blob sha from GitHub (`null` in local mode). `oldText` is `null` for added files, `newText` is `null` for removed files. `viewOnly: true` (repository file view without a commit) hides the change stats and the *No logical change* note. `state.mode` is `'changes'` or `'full'`.
 
 ### Files and what to change where
 
 | File | Role | Change it when you want to... |
 |---|---|---|
 | `manifest.json` | MV3 manifest. Permissions `storage`, `activeTab`; host `api.github.com` only | add permissions/hosts, bump the version |
-| `background.js` | Service worker. `openViewer(params)`; handles `{type:'openViewer'}` messages and toolbar clicks | change how the viewer is opened |
-| `content.js/.css` | Floating "XAML Diff" button on `github.com/<o>/<r>/pull/<n>`. URL-only, re-checked every 1 s and on `turbo:load` / `popstate` | change the button |
+| `background.js` | Service worker. `openViewer(params)`; handles `{type:'openViewer'}` messages (`pr` or `blob`) and toolbar clicks | change how the viewer is opened |
+| `content.js/.css` | Floating "XAML Diff" button on `github.com/<o>/<r>/pull/<n>` and `github.com/<o>/<r>/blob/<ref>/<path>.xaml`. URL-only, re-checked every 1 s and on `turbo:load` / `popstate` | change the button |
 | `options.html/.js` | Save / test / clear the GitHub token | change token handling |
 | `viewer.html` | Page shell: topbar (view + mode radios, `#progress`), `#summary`, `#local`, `#status`, `#files`, script tags | add top-level controls or scripts |
-| `viewer.js` | GitHub API (`apiFetch` with error hints, `fetchList` paged lists, `fetchContent` raw), PR summary with the *Changes from* commit picker (`commitPicker`, `state.commit`; `state.loadSeq` drops stale loads), Text-mode table, local compare, view/mode switching. File cards start collapsed (`state.open`); `renderFiles` adds the *Reviewed* checkbox (`state.reviewed`, checking collapses the card) and the *Full screen* button (Fullscreen API on the `.file` box) to each header, then `renderProgress` | loading, API errors, Text-mode rendering, file card header |
+| `viewer.js` | GitHub API (`apiFetch` with error hints, `fetchList` paged lists, `fetchContent` raw), PR summary with the *Changes from* commit picker (`commitPicker`, `state.commit`; `state.loadSeq` drops stale loads) and the commit message box (`commitInfo`), repository file view (`loadRepoFile`, `showRepoFile`, `renderRepoSummary`; no *Reviewed* checkbox there), Text-mode table, local compare, view/mode switching. File cards start collapsed (`state.open`); `renderFiles` adds the *Reviewed* checkbox (`state.reviewed`, checking collapses the card) and the *Full screen* button (Fullscreen API on the `.file` box) to each header, then `renderProgress` | loading, API errors, Text-mode rendering, file card header |
 | `lib/xaml-outline.js` | XAML → `[{ depth, text }]` lines. Owns **noise filtering** (`NOISE_ELEMENT_SUFFIXES`, `isNoiseAttr`) and shared helpers exported as `XamlOutline.helpers` | hide more designer noise, change Text-mode output |
 | `lib/diff.js` | `diffLines` (LCS with prefix/suffix trim, `MAX_CELLS` guard, deletions before insertions), `buildHunks(ops, context)`, `inlineSplit`, `stats` | Text-mode diff algorithm |
 | `lib/xaml-tree.js` | `buildTree` (XAML → activity tree), `diffTrees` (per-activity status), `walk` | recognize a new activity/property shape, change matching rules |
