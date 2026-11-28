@@ -1,6 +1,7 @@
-// Opens the viewer tab, either for a GitHub PR or in local-compare mode.
+// Opens the viewer tab: for a GitHub PR, for a .xaml file in a repository, or in local-compare mode.
 
 var PR_RE = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
+var BLOB_RE = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^?#]+\.xaml)(?:[?#]|$)/i;
 
 function openViewer(params) {
   var qs = params ? '?' + new URLSearchParams(params).toString() : '';
@@ -9,13 +10,15 @@ function openViewer(params) {
 
 chrome.runtime.onMessage.addListener(function (msg) {
   if (msg && msg.type === 'openViewer') {
-    openViewer({ owner: msg.owner, repo: msg.repo, pr: msg.pr });
+    openViewer(msg.pr ? { owner: msg.owner, repo: msg.repo, pr: msg.pr } : { owner: msg.owner, repo: msg.repo, blob: msg.blob });
   }
 });
 
-// Toolbar icon: PR page -> that PR, anywhere else -> local compare.
+// Toolbar icon: PR page -> that PR, .xaml file page -> that file, anywhere else -> local compare.
 chrome.action.onClicked.addListener(function (tab) {
   var m = tab && tab.url ? tab.url.match(PR_RE) : null;
+  var b = tab && tab.url ? tab.url.match(BLOB_RE) : null;
   if (m) openViewer({ owner: m[1], repo: m[2], pr: m[3] });
+  else if (b) openViewer({ owner: b[1], repo: b[2], blob: b[3] });
   else openViewer(null);
 });
